@@ -1,0 +1,54 @@
+# Step 9.5: on every push - build Release/Sanitize/Tsan, unit + component tests, a 60 s fuzz run,
+# the golden test, and a 30 s integration run (exchange + agents + relay at 1% loss + client)
+# that must pass bookcheck + reconcile. Logs and results are uploaded as artifacts.
+# DD-53: multicast may not be routed on CI runners, so the integration job falls back to unicast
+# transport (same MoldUDP64 bytes, no protocol code changes) if multicast is unavailable.
+name: ci
+on: [push, pull_request]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [release, sanitize, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (${{ matrix.build }})
+        run: make -j"$(nproc)" BUILD=${{ matrix.build }}
+      - name: Unit + component tests
+        env:
+          TTT_FUZZ_ITERS: "1000000"
+        run: make BUILD=${{ matrix.build }} test
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 60 s fuzz under ASan + UBSan
+        run: |
+          make -j"$(nproc)" BUILD=sanitize tests
+          timeout 70 env TTT_FUZZ_ITERS=20000000 ./build/sanitize/bin/test_fuzz_decoders || [ $? -eq 124 ]
+
+  golden-and-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release
+        run: make -j"$(nproc)" BUILD=release
+      - name: Golden test
+        run: tests/golden/run_golden.sh
+      - name: Journal replay is byte-identical
+        run: bash tests/integration/test_replay_identical.sh 15
+      - name: 30 s integration at 1% loss -> verify (bookcheck + reconcile)
+        run: |
+          sudo ip link set lo multicast on || true
+          sudo ip route add 239.192.0.0/14 dev lo || true
+          bash tests/integration/integration.sh 30
+      - name: Upload logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-logs
+          path: run/
